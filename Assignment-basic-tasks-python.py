@@ -78,7 +78,7 @@
 # Add any required imports here
 import math
 
-from pyspark.sql import DataFrame
+from pyspark.sql import DataFrame, Window
 import pyspark.sql.functions as F
 from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
@@ -303,6 +303,16 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 # COMMAND ----------
 
 distance = F.udf(haversine, "double")
+
+center1 = citiesDF.groupBy("Country").agg(
+    F.avg("Latitude").alias("Latitude1"),
+    F.avg("Longitude").alias("Longitude1"))
+
+center2 = citiesDF.withColumn(
+    "rank", F.row_number().over(Window.partitionBy("Country").orderBy(F.desc("Population")))
+).filter("rank <= 5").groupBy("Country").agg(
+    F.avg("Latitude").alias("Latitude2"),
+    F.avg("Longitude").alias("Longitude2"))
 
 centers = center1.join(center2, "Country").dropna()
 
