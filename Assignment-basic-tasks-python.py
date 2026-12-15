@@ -76,7 +76,11 @@
 # COMMAND ----------
 
 # Add any required imports here
-from pyspark.sql import DataFrame
+import math
+
+from pyspark.sql import DataFrame, Window
+import pyspark.sql.functions as F
+from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
 # COMMAND ----------
 
@@ -98,9 +102,67 @@ from pyspark.sql import DataFrame
 
 # COMMAND ----------
 
-largestNorthAmericanPublisher: str = ???
+salesPath = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/sales/video_game_sales_2024.csv"
 
-largestNorthAmericanPublisherSales: DataFrame = ???
+salesSchema = StructType([
+    StructField("title", StringType()),
+    StructField("console", StringType()),
+    StructField("genre", StringType()),
+    StructField("publisher", StringType()),
+    StructField("developer", StringType()),
+    StructField("critic_score", DoubleType()),
+    StructField("na_sales", DoubleType()),
+    StructField("jp_sales", DoubleType()),
+    StructField("pal_sales", DoubleType()),
+    StructField("other_sales", DoubleType()),
+    StructField("release_date", StringType()),
+])
+
+salesDF: DataFrame = (
+    spark.read
+    .schema(salesSchema)
+    .option("header", True)
+    .option("sep", "|")
+    .csv(salesPath)
+    .fillna(0.0, ["na_sales", "jp_sales", "pal_sales", "other_sales"])
+    .select(
+        "publisher",
+        "console",
+        F.year(F.to_date("release_date")).alias("year"),
+        "na_sales",
+        (F.col("na_sales") + F.col("jp_sales") + F.col("pal_sales") + F.col("other_sales")).alias("global_sales"),
+    )
+    .filter(F.col("year").between(2006, 2015) & F.col("publisher").isNotNull())
+    .cache()
+)
+
+topPublishers = (
+    salesDF
+    .groupBy("publisher")
+    .agg(F.sum("na_sales").alias("na_total"))
+    .orderBy(F.desc("na_total"))
+    .limit(2)
+    .collect()
+)
+
+
+def publisherYearlySales(publisher: str) -> DataFrame:
+    return (
+        salesDF
+        .filter(F.col("publisher") == publisher)
+        .groupBy("year")
+        .agg(
+            F.round(F.sum("na_sales"), 2).alias("na_total"),
+            F.round(F.sum("global_sales"), 2).alias("global_total"),
+            F.round(F.sum(F.when(F.col("console") == "PS3", F.col("global_sales")).otherwise(0.0)), 2).alias("ps3_total"),
+        )
+        .orderBy("year")
+    )
+
+
+largestNorthAmericanPublisher: str = topPublishers[0]["publisher"]
+
+largestNorthAmericanPublisherSales: DataFrame = publisherYearlySales(largestNorthAmericanPublisher)
 
 # COMMAND ----------
 
@@ -121,9 +183,9 @@ largestNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-secondNorthAmericanPublisher: str = ???
+secondNorthAmericanPublisher: str = topPublishers[1]["publisher"]
 
-secondNorthAmericanPublisherSales: DataFrame = ???
+secondNorthAmericanPublisherSales: DataFrame = publisherYearlySales(secondNorthAmericanPublisher)
 
 # COMMAND ----------
 
@@ -159,13 +221,27 @@ secondNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-tampereLatitude: float = ???
-tampereLongitude: float = ???
+path = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/cities/"
+citiesDF = spark.read.parquet(path + "world_cities").cache()
+countriesDF = spark.read.parquet(path + "country_codes").cache()
 
-areaCitiesDF: ???
+tampere = citiesDF.filter("City = 'Tampere' AND Country = 'fi'").first()
+tampereLatitude: float = tampere.Latitude
+tampereLongitude: float = tampere.Longitude
 
-otherFinnishCitiesCount: int = ???
-otherLargestFinnishCity: str = ???
+nearbyCities = citiesDF.filter(
+    citiesDF.Latitude.between(tampereLatitude-4, tampereLatitude+4) &
+    citiesDF.Longitude.between(tampereLongitude-4, tampereLongitude+4))
+
+
+areaCitiesDF= nearbyCities.join(countriesDF, nearbyCities.Country == F.lower(countriesDF.iso2)).groupBy("name").agg(
+    F.count("*").alias("Cities"),
+    F.max_by("City", "population").alias("largest_city")
+).withColumnRenamed("name", "country").orderBy("cities", ascending=False)
+
+otherCities = citiesDF.filter(citiesDF.Country == "fi").exceptAll(nearbyCities)
+otherFinnishCitiesCount: int = otherCities.count()
+otherLargestFinnishCity: str = otherCities.orderBy("Population", ascending=False).first()["City"]
 
 # COMMAND ----------
 
@@ -207,8 +283,6 @@ print(f"The largest of these cities is: {otherLargestFinnishCity}")
 
 # COMMAND ----------
 
-import math
-
 # returns the distance between points (lat1, lon1) and (lat2, lon2) in kilometers
 # https://en.wikipedia.org/wiki/Haversine_formula
 # NOTE: the original formula had a bug, and it was fixed on November 23 (either version can be used in submissions)
@@ -228,7 +302,24 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 # COMMAND ----------
 
-countryCentersDF: DataFrame = ???
+distance = F.udf(haversine, "double")
+
+center1 = citiesDF.groupBy("Country").agg(
+    F.avg("Latitude").alias("Latitude1"),
+    F.avg("Longitude").alias("Longitude1"))
+
+center2 = citiesDF.withColumn(
+    "rank", F.row_number().over(Window.partitionBy("Country").orderBy(F.desc("Population")))
+).filter("rank <= 5").groupBy("Country").agg(
+    F.avg("Latitude").alias("Latitude2"),
+    F.avg("Longitude").alias("Longitude2"))
+
+centers = center1.join(center2, "Country").dropna()
+
+countryCentersDF: DataFrame = centers.join(
+    countriesDF, centers.Country == F.lower(countriesDF.iso2)
+).select(F.col("name").alias("Country"), "Latitude1", "Longitude1", "Latitude2", "Longitude2", F.round(distance("Latitude1", "Longitude1", "Latitude2", "Longitude2"), 3).alias("distance")
+).orderBy("distance", ascending=False).limit(8)
 
 # COMMAND ----------
 
@@ -260,7 +351,21 @@ countryCentersDF.show(truncate=False)
 
 # COMMAND ----------
 
-nordicCitiesDF: DataFrame = ???
+nordic = citiesDF.filter("Country IN ('fi','se','no','dk','is') AND Population >= 500").join(centers, "Country")
+
+nordic = nordic.withColumn("Distance1", distance("Latitude", "Longitude", "Latitude1", "Longitude1"))
+nordic = nordic.withColumn("Distance2", distance("Latitude", "Longitude", "Latitude2", "Longitude2"))
+
+closest = nordic.groupBy("Country").agg(
+    F.min_by("City", "Distance1").alias("City1"),
+    F.min_by("Population", "Distance1").alias("Population1"),
+    F.round(F.min("Distance1"), 3).alias("Distance1"),
+    F.min_by("City", "Distance2").alias("City2"),
+    F.min_by("Population", "Distance2").alias("Population2"),
+    F.round(F.min("Distance2"), 3).alias("Distance2"))
+
+nordicCitiesDF: DataFrame = closest.join(countriesDF, closest.Country == F.lower(countriesDF.iso2)).select(
+    F.col("name").alias("Country"), "City1", "Population1", "Distance1", "City2", "Population2", "Distance2").orderBy("Country")
 
 # COMMAND ----------
 

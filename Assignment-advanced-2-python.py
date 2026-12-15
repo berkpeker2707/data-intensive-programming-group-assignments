@@ -43,7 +43,9 @@
 # COMMAND ----------
 
 # Add any required imports here
-from pyspark.sql import DataFrame
+from pyspark.sql import DataFrame, Window
+from pyspark.sql import functions as F
+from pyspark.sql.types import StructType, StructField, IntegerType, StringType
 
 # COMMAND ----------
 
@@ -116,7 +118,133 @@ from pyspark.sql import DataFrame
 
 # COMMAND ----------
 
-tenMostFrequentWordsDF: DataFrame = ???
+# required data (student berk added this cell)
+BASE_PATH = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/wikipedia"
+
+EXCLUDED_WORDS = [
+    "january", "february", "march", "april", "may", "june", "july",
+    "august", "september", "october", "november", "december",
+    "summer", "autumn", "winter", "spring",
+]
+
+# COMMAND ----------
+
+# required functions and dataframes (again, student berk added this cell)
+def make_join_key(col):
+    # normalized join key by dropping escapes (url), lower case, keep only letters and digits
+    return F.regexp_replace(
+        F.lower(F.regexp_replace(col, r"%[0-9A-Fa-f]{2}", "")), r"[^a-z0-9]", ""
+    )
+
+
+# XML articles
+xmlArticlesDF: DataFrame = (
+    spark.read
+    .format("xml")
+    .option("rowTag", "page")
+    .option("inferSchema", "false")
+    .load(f"{BASE_PATH}/xml")
+    .select(
+        F.col("title").alias("title"),
+        F.to_date(F.substring(F.col("revision.timestamp"), 1, 10)).alias("date"),
+        F.col("revision.text._VALUE").alias("text"),
+    )
+)
+
+# raw text articles, one article per file, title taken from the file name
+txtFilesDF: DataFrame = (
+    spark.read
+    .text(f"{BASE_PATH}/txt", wholetext=True)
+    .select(
+        F.trim(F.regexp_replace(
+            F.regexp_replace(F.col("_metadata.file_name"), r"\.txt$", ""), "_", " "
+        )).alias("title_from_file_name"),
+        F.col("value").alias("text"),
+    )
+    .withColumn("join_key", make_join_key(F.col("title_from_file_name")))
+)
+
+# metadata for the raw text articles such as title and last update date
+# assumes one metadata block per file, with a "title" line and a yyyy-mm-dd timestamp.
+metadataDF: DataFrame = (
+    spark.read
+    .text(f"{BASE_PATH}/metadata_txt", wholetext=True)
+    .select(
+        F.regexp_extract("value", r"(?im)^\s*title\s*[:=]\s*(.+?)\s*$", 1).alias("title_from_metadata"),
+        F.coalesce(
+            F.nullif(F.regexp_extract(
+                "value", r"(?i)(?:timestamp|date|updated|modified)\D{0,30}(\d{4}-\d{2}-\d{2})", 1
+            ), F.lit("")),
+            F.nullif(F.regexp_extract("value", r"(\d{4}-\d{2}-\d{2})", 1), F.lit("")),
+        ).alias("date_text"),
+    )
+    .filter(F.col("title_from_metadata") != "")
+    .withColumn("join_key", make_join_key(F.col("title_from_metadata")))
+    .select("join_key", "title_from_metadata", F.to_date("date_text").alias("date"))
+    .dropDuplicates(["join_key"])
+)
+
+txtArticlesDF: DataFrame = (
+    txtFilesDF
+    .join(metadataDF, on="join_key", how="left")
+    .select(
+        F.coalesce(F.col("title_from_metadata"), F.col("title_from_file_name")).alias("title"),
+        F.col("date"),
+        F.col("text"),
+    )
+)
+
+articlesDF: DataFrame = (
+    xmlArticlesDF
+    .unionByName(txtArticlesDF)
+    .filter(F.col("text").isNotNull())
+    .dropDuplicates(["title"])
+    .withColumn("characters", F.length("text"))
+    .cache()
+)
+
+totalArticleCount: int = articlesDF.count()
+
+# words according to the task definition:
+# remove . , ! ? ( ) [ ] { }, lower case, split by space / tab / - / + : ; and line breaks,
+# keep only a-z words with at least 5 letters that are not months or seasons
+wordCountPerArticleDF: DataFrame = (
+    articlesDF
+    .select(
+        "title",
+        F.explode(
+            F.split(
+                F.lower(F.regexp_replace("text", r"[.,!?()\[\]{}]", "")),
+                r"[ \t\n+:;-]+",
+            )
+        ).alias("word"),
+    )
+    .filter(F.col("word").rlike("^[a-z]{5,}$"))
+    .filter(~F.col("word").isin(EXCLUDED_WORDS))
+    .groupBy("title", "word")
+    .agg(F.count(F.lit(1)).alias("count_in_article"))
+    .cache()
+)
+
+# number of articles containing each word and the total count of each word
+wordSummaryDF: DataFrame = (
+    wordCountPerArticleDF
+    .groupBy("word")
+    .agg(
+        F.count(F.lit(1)).alias("title_count"),
+        F.sum("count_in_article").alias("word_count"),
+    )
+    .cache()
+)
+
+# COMMAND ----------
+
+tenMostFrequentWordsDF: DataFrame = (
+    wordSummaryDF
+    .orderBy(F.desc("word_count"), F.asc("word"))
+    .limit(10)
+    .select("word", "title_count", "word_count")
+)
 
 # COMMAND ----------
 
@@ -125,7 +253,16 @@ tenMostFrequentWordsDF.show(truncate=False)
 
 # COMMAND ----------
 
-softwareArticles: list[str] = ???
+softwareArticles: list[str] = [
+    row.title
+    for row in (
+        wordCountPerArticleDF
+        .filter((F.col("word") == "software") & (F.col("count_in_article") > 6))
+        .select("title")
+        .orderBy("title")
+        .collect()
+    )
+]
 
 # COMMAND ----------
 
@@ -135,7 +272,42 @@ for title in softwareArticles:
 
 # COMMAND ----------
 
-longestWordsDF: DataFrame = ???  
+
+# constants
+PERCENT_LIMITS: list[int] = [10, 25, 50, 75, 90, 95]
+WORDS_PER_COLUMN: int = 10
+
+# in 100 articles, if a word appears 50 times, thn the percentage is 50.
+# percent limit -> its 10 longest words, e.g. 10 -> ["telecommunications", ...]
+longestWordsByPercent: dict[int, list[str]] = {}
+
+for percentLimit in PERCENT_LIMITS:
+    # how many articles a word must appear in, e.g. 250 articles and 10 % -> 25 articles
+    minArticleCount: float = totalArticleCount * percentLimit / 100
+
+    commonWordsDF: DataFrame = wordSummaryDF.filter(F.col("title_count") >= minArticleCount)
+
+    # order longest first, alphabetically
+    longestCommonWordsDF: DataFrame = (
+        commonWordsDF
+        .orderBy(F.length("word").desc(), F.col("word").asc())  
+        .limit(WORDS_PER_COLUMN)
+    )
+
+    longestWordsByPercent[percentLimit] = [row.word for row in longestCommonWordsDF.collect()]
+
+# Build the result table one row (= one rank) at a time
+# ranking them according to length and number of words
+resultRows: list[list] = []
+for rank in range(1, WORDS_PER_COLUMN + 1):
+    resultRow = [rank]
+    for percentLimit in PERCENT_LIMITS:
+        resultRow.append(longestWordsByPercent[percentLimit][rank - 1])
+    resultRows.append(resultRow)
+
+resultColumnNames: list[str] = ["rank"] + [f"word_{percentLimit}" for percentLimit in PERCENT_LIMITS]
+
+longestWordsDF: DataFrame = spark.createDataFrame(resultRows, resultColumnNames)
 
 # COMMAND ----------
 
@@ -144,7 +316,38 @@ longestWordsDF.show(truncate=False)
 
 # COMMAND ----------
 
-frequentWordsDF: DataFrame = ???
+WORDS_PER_ARTICLE: int = 6
+
+oldLongArticlesDF: DataFrame = (
+    articlesDF
+    .filter(F.col("date") < F.lit("2026-10-08").cast("date"))
+    .filter(F.col("characters") >= 100000)
+    .select("title", "date", "characters")
+)
+
+wordRankInArticleWindow = Window.partitionBy("title").orderBy(F.desc("count_in_article"), F.asc("word"))
+
+topWordsPerArticleDF: DataFrame = (
+    wordCountPerArticleDF
+    .join(oldLongArticlesDF.select("title"), on="title", how="left_semi")
+    .withColumn("rank", F.row_number().over(wordRankInArticleWindow))
+    .filter(F.col("rank") <= WORDS_PER_ARTICLE)
+    .groupBy("title")
+    .pivot("rank", list(range(1, WORDS_PER_ARTICLE + 1)))
+    .agg(F.first("word"))
+)
+
+frequentWordsDF: DataFrame = (
+    oldLongArticlesDF
+    .join(topWordsPerArticleDF, on="title", how="inner")
+    .select(
+        "title",
+        "date",
+        "characters",
+        *[F.col(str(i)).alias(f"word_{i}") for i in range(1, WORDS_PER_ARTICLE + 1)],
+    )
+    .orderBy("date", "title")
+)
 
 # COMMAND ----------
 
@@ -157,3 +360,4 @@ frequentWordsDF.show(truncate=False)
 # MAGIC ## General information
 # MAGIC
 # MAGIC Add any group work and AI related information about the Advanced task 2 to the Basic tasks notebook (Basic Task 10, General information).
+# MAGIC - This task is done by Berk alone, and Berk (which is I) used LLM (Anthropic's Claude) for help and to help optimize the code.
