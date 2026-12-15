@@ -76,7 +76,11 @@
 # COMMAND ----------
 
 # Add any required imports here
+import math
+
 from pyspark.sql import DataFrame
+import pyspark.sql.functions as F
+from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
 # COMMAND ----------
 
@@ -98,9 +102,74 @@ from pyspark.sql import DataFrame
 
 # COMMAND ----------
 
-largestNorthAmericanPublisher: str = ???
+salesPath = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/sales/video_game_sales_2024.csv"
 
-largestNorthAmericanPublisherSales: DataFrame = ???
+# Explicit schema: no extra pass over the file for schema inference.
+# release_date is read as a string and converted with to_date below.
+salesSchema = StructType([
+    StructField("title", StringType()),
+    StructField("console", StringType()),
+    StructField("genre", StringType()),
+    StructField("publisher", StringType()),
+    StructField("developer", StringType()),
+    StructField("critic_score", DoubleType()),
+    StructField("na_sales", DoubleType()),
+    StructField("jp_sales", DoubleType()),
+    StructField("pal_sales", DoubleType()),
+    StructField("other_sales", DoubleType()),
+    StructField("release_date", StringType()),
+])
+
+# The file is read only once: keep the needed columns and the games released in 2006-2015,
+# treat missing sales as 0. Cached because both Task 1 and Task 2 use it.
+salesDF: DataFrame = (
+    spark.read
+    .schema(salesSchema)
+    .option("header", True)
+    .option("sep", "|")
+    .csv(salesPath)
+    .fillna(0.0, ["na_sales", "jp_sales", "pal_sales", "other_sales"])
+    .select(
+        "publisher",
+        "console",
+        F.year(F.to_date("release_date")).alias("year"),
+        "na_sales",
+        # There is no total sales column: global sales = sum of all regions.
+        (F.col("na_sales") + F.col("jp_sales") + F.col("pal_sales") + F.col("other_sales")).alias("global_sales"),
+    )
+    .filter(F.col("year").between(2006, 2015) & F.col("publisher").isNotNull())
+    .cache()
+)
+
+# The two publishers with the highest North American sales (only 2 rows are collected to the driver).
+topPublishers = (
+    salesDF
+    .groupBy("publisher")
+    .agg(F.sum("na_sales").alias("na_total"))
+    .orderBy(F.desc("na_total"))
+    .limit(2)
+    .collect()
+)
+
+
+def publisherYearlySales(publisher: str) -> DataFrame:
+    """Yearly North American, global and PS3 sales (in millions) for the given publisher."""
+    return (
+        salesDF
+        .filter(F.col("publisher") == publisher)
+        .groupBy("year")
+        .agg(
+            F.round(F.sum("na_sales"), 2).alias("na_total"),
+            F.round(F.sum("global_sales"), 2).alias("global_total"),
+            F.round(F.sum(F.when(F.col("console") == "PS3", F.col("global_sales")).otherwise(0.0)), 2).alias("ps3_total"),
+        )
+        .orderBy("year")
+    )
+
+
+largestNorthAmericanPublisher: str = topPublishers[0]["publisher"]
+
+largestNorthAmericanPublisherSales: DataFrame = publisherYearlySales(largestNorthAmericanPublisher)
 
 # COMMAND ----------
 
@@ -121,9 +190,10 @@ largestNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-secondNorthAmericanPublisher: str = ???
+# Reuses the cached data and the ranking from Task 1.
+secondNorthAmericanPublisher: str = topPublishers[1]["publisher"]
 
-secondNorthAmericanPublisherSales: DataFrame = ???
+secondNorthAmericanPublisherSales: DataFrame = publisherYearlySales(secondNorthAmericanPublisher)
 
 # COMMAND ----------
 
@@ -159,11 +229,10 @@ secondNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-from pyspark.sql.functions import lower, count, max_by
-
 path = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/cities/"
-citiesDF = spark.read.parquet(path + "world_cities")
-countriesDF = spark.read.parquet(path + "country_codes")
+# Both are read only once and cached, because Tasks 3, 4 and 5 use them repeatedly.
+citiesDF = spark.read.parquet(path + "world_cities").cache()
+countriesDF = spark.read.parquet(path + "country_codes").cache()
 
 tampere = citiesDF.filter("City = 'Tampere' AND Country = 'fi'").first()
 tampereLatitude: float = tampere.Latitude
@@ -174,9 +243,9 @@ nearbyCities = citiesDF.filter(
     citiesDF.Longitude.between(tampereLongitude-4, tampereLongitude+4))
 
 
-areaCitiesDF= nearbyCities.join(countriesDF, nearbyCities.Country == lower(countriesDF.iso2)).groupBy("name").agg(
-    count("*").alias("Cities"),
-    max_by("City", "population").alias("largest_city")
+areaCitiesDF= nearbyCities.join(countriesDF, nearbyCities.Country == F.lower(countriesDF.iso2)).groupBy("name").agg(
+    F.count("*").alias("Cities"),
+    F.max_by("City", "population").alias("largest_city")
 ).withColumnRenamed("name", "country").orderBy("cities", ascending=False)
 
 otherCities = citiesDF.filter(citiesDF.Country == "fi").exceptAll(nearbyCities)
@@ -223,8 +292,6 @@ print(f"The largest of these cities is: {otherLargestFinnishCity}")
 
 # COMMAND ----------
 
-import math
-
 # returns the distance between points (lat1, lon1) and (lat2, lon2) in kilometers
 # https://en.wikipedia.org/wiki/Haversine_formula
 # NOTE: the original formula had a bug, and it was fixed on November 23 (either version can be used in submissions)
@@ -244,16 +311,13 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 # COMMAND ----------
 
-from pyspark.sql import DataFrame
-from pyspark.sql.functions import udf, round, lower
-
-distance = udf(haversine, "double")
+distance = F.udf(haversine, "double")
 
 centers = center1.join(center2, "Country").dropna()
 
 countryCentersDF: DataFrame = centers.join(
-    countriesDF, centers.Country == lower(countriesDF.iso2)
-).select(col("name").alias("Country"), "Latitude1", "Longitude1", "Latitude2", "Longitude2", round(distance("Latitude1", "Longitude1", "Latitude2", "Longitude2"), 3).alias("distance")
+    countriesDF, centers.Country == F.lower(countriesDF.iso2)
+).select(F.col("name").alias("Country"), "Latitude1", "Longitude1", "Latitude2", "Longitude2", F.round(distance("Latitude1", "Longitude1", "Latitude2", "Longitude2"), 3).alias("distance")
 ).orderBy("distance", ascending=False).limit(8)
 
 # COMMAND ----------
@@ -286,23 +350,21 @@ countryCentersDF.show(truncate=False)
 
 # COMMAND ----------
 
-from pyspark.sql.functions import min_by, min
-
 nordic = citiesDF.filter("Country IN ('fi','se','no','dk','is') AND Population >= 500").join(centers, "Country")
 
 nordic = nordic.withColumn("Distance1", distance("Latitude", "Longitude", "Latitude1", "Longitude1"))
 nordic = nordic.withColumn("Distance2", distance("Latitude", "Longitude", "Latitude2", "Longitude2"))
 
 closest = nordic.groupBy("Country").agg(
-    min_by("City", "Distance1").alias("City1"),
-    min_by("Population", "Distance1").alias("Population1"),
-    round(min("Distance1"), 3).alias("Distance1"),
-    min_by("City", "Distance2").alias("City2"),
-    min_by("Population", "Distance2").alias("Population2"),
-    round(min("Distance2"), 3).alias("Distance2"))
+    F.min_by("City", "Distance1").alias("City1"),
+    F.min_by("Population", "Distance1").alias("Population1"),
+    F.round(F.min("Distance1"), 3).alias("Distance1"),
+    F.min_by("City", "Distance2").alias("City2"),
+    F.min_by("Population", "Distance2").alias("Population2"),
+    F.round(F.min("Distance2"), 3).alias("Distance2"))
 
-nordicCitiesDF: DataFrame = closest.join(countriesDF, closest.Country == lower(countriesDF.iso2)).select(
-    col("name").alias("Country"), "City1", "Population1", "Distance1", "City2", "Population2", "Distance2").orderBy("Country")
+nordicCitiesDF: DataFrame = closest.join(countriesDF, closest.Country == F.lower(countriesDF.iso2)).select(
+    F.col("name").alias("Country"), "City1", "Population1", "Distance1", "City2", "Population2", "Distance2").orderBy("Country")
 
 # COMMAND ----------
 
