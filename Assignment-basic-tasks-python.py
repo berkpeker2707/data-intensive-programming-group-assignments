@@ -104,8 +104,6 @@ from pyspark.sql.types import StructType, StructField, StringType, DoubleType
 
 salesPath = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/sales/video_game_sales_2024.csv"
 
-# Explicit schema: no extra pass over the file for schema inference.
-# release_date is read as a string and converted with to_date below.
 salesSchema = StructType([
     StructField("title", StringType()),
     StructField("console", StringType()),
@@ -120,8 +118,6 @@ salesSchema = StructType([
     StructField("release_date", StringType()),
 ])
 
-# The file is read only once: keep the needed columns and the games released in 2006-2015,
-# treat missing sales as 0. Cached because both Task 1 and Task 2 use it.
 salesDF: DataFrame = (
     spark.read
     .schema(salesSchema)
@@ -134,14 +130,12 @@ salesDF: DataFrame = (
         "console",
         F.year(F.to_date("release_date")).alias("year"),
         "na_sales",
-        # There is no total sales column: global sales = sum of all regions.
         (F.col("na_sales") + F.col("jp_sales") + F.col("pal_sales") + F.col("other_sales")).alias("global_sales"),
     )
     .filter(F.col("year").between(2006, 2015) & F.col("publisher").isNotNull())
     .cache()
 )
 
-# The two publishers with the highest North American sales (only 2 rows are collected to the driver).
 topPublishers = (
     salesDF
     .groupBy("publisher")
@@ -153,7 +147,6 @@ topPublishers = (
 
 
 def publisherYearlySales(publisher: str) -> DataFrame:
-    """Yearly North American, global and PS3 sales (in millions) for the given publisher."""
     return (
         salesDF
         .filter(F.col("publisher") == publisher)
@@ -190,7 +183,6 @@ largestNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-# Reuses the cached data and the ranking from Task 1.
 secondNorthAmericanPublisher: str = topPublishers[1]["publisher"]
 
 secondNorthAmericanPublisherSales: DataFrame = publisherYearlySales(secondNorthAmericanPublisher)
@@ -230,7 +222,6 @@ secondNorthAmericanPublisherSales.show()
 # COMMAND ----------
 
 path = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/cities/"
-# Both are read only once and cached, because Tasks 3, 4 and 5 use them repeatedly.
 citiesDF = spark.read.parquet(path + "world_cities").cache()
 countriesDF = spark.read.parquet(path + "country_codes").cache()
 
