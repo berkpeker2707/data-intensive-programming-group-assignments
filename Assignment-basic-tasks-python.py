@@ -159,13 +159,29 @@ secondNorthAmericanPublisherSales.show()
 
 # COMMAND ----------
 
-tampereLatitude: float = ???
-tampereLongitude: float = ???
+from pyspark.sql.functions import lower, count, max_by
 
-areaCitiesDF: ???
+path = "wasbs://shared@tunics320f2026gen2.blob.core.windows.net/assignment/cities/"
+citiesDF = spark.read.parquet(path + "world_cities")
+countriesDF = spark.read.parquet(path + "country_codes")
 
-otherFinnishCitiesCount: int = ???
-otherLargestFinnishCity: str = ???
+tampere = citiesDF.filter("City = 'Tampere' AND Country = 'fi'").first()
+tampereLatitude: float = tampere.Latitude
+tampereLongitude: float = tampere.Longitude
+
+nearbyCities = citiesDF.filter(
+    citiesDF.Latitude.between(tampereLatitude-4, tampereLatitude+4) &
+    citiesDF.Longitude.between(tampereLongitude-4, tampereLongitude+4))
+
+
+areaCitiesDF= nearbyCities.join(countriesDF, nearbyCities.Country == lower(countriesDF.iso2)).groupBy("name").agg(
+    count("*").alias("Cities"),
+    max_by("City", "population").alias("largest_city")
+).withColumnRenamed("name", "country").orderBy("cities", ascending=False)
+
+otherCities = citiesDF.filter(citiesDF.Country == "fi").exceptAll(nearbyCities)
+otherFinnishCitiesCount: int = otherCities.count()
+otherLargestFinnishCity: str = otherCities.orderBy("Population", ascending=False).first()["City"]
 
 # COMMAND ----------
 
@@ -228,7 +244,17 @@ def haversine(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
 
 # COMMAND ----------
 
-countryCentersDF: DataFrame = ???
+from pyspark.sql import DataFrame
+from pyspark.sql.functions import udf, round, lower
+
+distance = udf(haversine, "double")
+
+centers = center1.join(center2, "Country").dropna()
+
+countryCentersDF: DataFrame = centers.join(
+    countriesDF, centers.Country == lower(countriesDF.iso2)
+).select(col("name").alias("Country"), "Latitude1", "Longitude1", "Latitude2", "Longitude2", round(distance("Latitude1", "Longitude1", "Latitude2", "Longitude2"), 3).alias("distance")
+).orderBy("distance", ascending=False).limit(8)
 
 # COMMAND ----------
 
@@ -260,7 +286,23 @@ countryCentersDF.show(truncate=False)
 
 # COMMAND ----------
 
-nordicCitiesDF: DataFrame = ???
+from pyspark.sql.functions import min_by, min
+
+nordic = citiesDF.filter("Country IN ('fi','se','no','dk','is') AND Population >= 500").join(centers, "Country")
+
+nordic = nordic.withColumn("Distance1", distance("Latitude", "Longitude", "Latitude1", "Longitude1"))
+nordic = nordic.withColumn("Distance2", distance("Latitude", "Longitude", "Latitude2", "Longitude2"))
+
+closest = nordic.groupBy("Country").agg(
+    min_by("City", "Distance1").alias("City1"),
+    min_by("Population", "Distance1").alias("Population1"),
+    round(min("Distance1"), 3).alias("Distance1"),
+    min_by("City", "Distance2").alias("City2"),
+    min_by("Population", "Distance2").alias("Population2"),
+    round(min("Distance2"), 3).alias("Distance2"))
+
+nordicCitiesDF: DataFrame = closest.join(countriesDF, closest.Country == lower(countriesDF.iso2)).select(
+    col("name").alias("Country"), "City1", "Population1", "Distance1", "City2", "Population2", "Distance2").orderBy("Country")
 
 # COMMAND ----------
 
