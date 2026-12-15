@@ -30,6 +30,10 @@ This repository contains our group assignment solutions for the Data-Intensive P
 
 Each group member works on a separate branch. Completed solutions are reviewed and merged into the main branch.
 
+- **Bahar:** Basic Tasks 1–5 and their optimizations
+- **Farnaz:** Basic Tasks 6–9 and Advanced Task 1 or 3
+- **Berk:** Advanced Task 3
+
 ## Data Sources
 
 The datasets are provided as part of the course. Original data sources are credited in the corresponding assignment notebooks.
